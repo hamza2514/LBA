@@ -131,14 +131,27 @@ def _frame_from_grid(grid: pd.DataFrame) -> pd.DataFrame | None:
 
 
 # ------------------------------------------------------------------------ PDF
-def _looks_like_sno_table(table: list[list]) -> bool:
-    """Real operation rows start with a plain integer Sr. No and have enough
-    columns to be a data table (not a totals scrap or a header block)."""
-    if not table or len(table[0] or []) < 5:
+def _is_number(cell: object) -> bool:
+    try:
+        float(str(cell or "").strip())
+    except ValueError:
         return False
-    first_cells = [(row[0] or "").strip() for row in table if row]
-    numeric = [c for c in first_cells if c.replace(".", "", 1).isdigit()]
-    return len(numeric) >= max(2, len(first_cells) // 2)
+    return True
+
+
+def _is_operation_row(row: list) -> bool:
+    """A real operation row: a text description plus a numeric SAM.
+
+    Sr.No is deliberately NOT used (it is often wrong or missing in source
+    OBs). Checked per row, not per table, because pdfplumber can merge the
+    report's header block and the last operation rows of a page into one table.
+    """
+    if not row or len(row) < 5:
+        return False
+    description = re.sub(r"\s+", " ", row[1] or "").strip()
+    if not re.search(r"[A-Za-z]", description) or "total" in description.lower():
+        return False
+    return _is_number(row[4])
 
 
 def _page_section_labels(page) -> list[tuple[float, str]]:
@@ -154,23 +167,14 @@ def _page_section_labels(page) -> list[tuple[float, str]]:
     ]
 
 
-def _table_to_records(table: list[list], section: str) -> list[dict]:
-    records = []
-    for r in table:
-        cell0 = (r[0] or "").strip()
-        if not cell0.replace(".", "", 1).isdigit():
-            continue  # stray "Sub Total:" / header rows mixed into a table
-        operation = re.sub(r"\s+", " ", (r[1] or "")).strip() if len(r) > 1 else ""
-        if not operation:
-            continue
-        records.append({
-            "Sr.No": cell0,
-            "Operation Description": operation,
-            "Machine Type": (r[2] or "").strip() if len(r) > 2 else "",
-            "SAM": (r[4] or "").strip() if len(r) > 4 else "",
-            "Section": section,
-        })
-    return records
+def _row_to_record(row: list, section: str) -> dict:
+    return {
+        "Sr.No": (row[0] or "").strip(),
+        "Operation Description": re.sub(r"\s+", " ", row[1] or "").strip(),
+        "Machine Type": (row[2] or "").strip(),
+        "SAM": (row[4] or "").strip(),
+        "Section": section,
+    }
 
 
 def _extract_numbered_operation_rows(pdf) -> pd.DataFrame | None:
@@ -183,15 +187,19 @@ def _extract_numbered_operation_rows(pdf) -> pd.DataFrame | None:
     records: list[dict] = []
     current = ""
     for page in pdf.pages:
-        events = [(top, "label", name) for top, name in _page_section_labels(page)]
-        events += [(t.bbox[1], "table", t) for t in page.find_tables()]
-        for _, kind, payload in sorted(events, key=lambda e: e[0]):
+        # Rows are placed by their own vertical position, so a section caption
+        # that sits in the middle of a table region still applies from there on.
+        events: list[tuple[float, int, str, object]] = [
+            (top, 0, "label", name) for top, name in _page_section_labels(page)
+        ]
+        for table in page.find_tables():
+            for geometry, cells in zip(table.rows, table.extract()):
+                events.append((geometry.bbox[1], 1, "row", cells))
+        for _, _, kind, payload in sorted(events, key=lambda e: e[:2]):
             if kind == "label":
                 current = payload
-                continue
-            table = payload.extract()
-            if _looks_like_sno_table(table):
-                records.extend(_table_to_records(table, current))
+            elif _is_operation_row(payload):
+                records.append(_row_to_record(payload, current))
 
     if len(records) < 2:
         return None
